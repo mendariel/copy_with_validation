@@ -1,0 +1,849 @@
+import os
+import hashlib
+import threading
+import queue
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import subprocess
+import re
+import time
+from datetime import datetime
+import json
+from pathlib import Path
+
+# ===== Inline SafeCopyEngine for real-time copying & hashing (replaces robocopy) =====
+class SafeCopyEngine:
+    def __init__(self, verify_hash=True, chunk_size=65536):
+        self.verify_hash = verify_hash
+        self.chunk = chunk_size
+        self.stop = threading.Event()
+
+    def _hash(self, file_path, progress_cb=None, phase_label="Hashing"):
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return None
+        h = hashlib.md5()
+        done = 0
+        with open(file_path, 'rb') as f:
+            while True:
+                if self.stop.is_set():
+                    return None
+                data = f.read(self.chunk)
+                if not data:
+                    break
+                h.update(data)
+                done += len(data)
+                if progress_cb and size > 4_000_000:  # animate only for larger files
+                    progress_cb(f"{phase_label}: {os.path.basename(file_path)}", (done/size)*100)
+        return h.hexdigest()
+
+    # Removed formatting helper; we now display full hash in UI
+    def copy_file(self, src, dst, callbacks):
+        """Copy a single file with optional hash verification and progress callbacks."""
+        start_time = time.time()
+        try:
+            size = os.path.getsize(src)
+        except OSError:
+            callbacks['file_done'](src, False, None, None, 0)
+            return
+        callbacks['file_start'](src, size)
+
+        # Source hash (before copy) if enabled
+        if self.verify_hash:
+            shash = self._hash(src, callbacks['copy_progress'])
+        else:
+            shash = None
+        callbacks['source_hash'](src, shash if shash else None)
+
+        # Ensure destination directory exists
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = str(Path(dst).with_suffix(Path(dst).suffix + '.tmp_copy'))
+
+        copied = 0
+        try:
+            with open(src, 'rb') as fsrc, open(tmp_path, 'wb') as fdst:
+                while True:
+                    if self.stop.is_set():
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                        callbacks['file_done'](src, False, shash, None, time.time()-start_time)
+                        return
+                    chunk = fsrc.read(self.chunk)
+                    if not chunk:
+                        break
+                    fdst.write(chunk)
+                    copied += len(chunk)
+                    callbacks['copy_progress'](f"Copying: {os.path.basename(src)}", (copied/size)*100)
+            # Atomic move into place
+            os.replace(tmp_path, dst)
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            callbacks['global_message'](f"Error copying {os.path.basename(src)}: {e}")
+            callbacks['file_done'](src, False, shash, None, time.time()-start_time)
+            return
+
+        # Target hash (after copy) if enabled
+        if self.verify_hash:
+            thash = self._hash(dst, callbacks['copy_progress'], phase_label="Verifying")
+        else:
+            thash = None
+        match = (shash == thash) if (shash and thash) else True
+        callbacks['target_hash'](dst, thash if thash else None, match)
+        callbacks['file_done'](src, True, shash, thash, time.time()-start_time)
+
+    def copy_tree(self, source, target, callbacks):
+        """Copy a file or an entire directory tree."""
+        if os.path.isfile(source):
+            # If target is a directory, keep basename; else treat target as file path
+            dst = target if not os.path.isdir(target) else os.path.join(target, os.path.basename(source))
+            self.copy_file(source, dst, callbacks)
+            callbacks['overall_progress'](100, 1, 1)
+            return
+
+        all_files = []
+        for root, _dirs, files in os.walk(source):
+            for name in files:
+                all_files.append(os.path.join(root, name))
+        total = len(all_files)
+        if total == 0:
+            callbacks['global_message']('No files found in source')
+            return
+        for idx, src in enumerate(all_files, 1):
+            if self.stop.is_set():
+                callbacks['global_message']('Copy cancelled')
+                break
+            rel_path = os.path.relpath(src, source)
+            dst = os.path.join(target, rel_path)
+            self.copy_file(src, dst, callbacks)
+            callbacks['overall_progress'](idx/total * 100, idx, total)
+
+
+gui_queue = queue.Queue()
+stop_flag = threading.Event()
+current_engine = None  # Active SafeCopyEngine instance
+
+# Mapping from filename (basename) to tree item id
+file_row_ids = {}
+
+def _insert_engine_row(filename, size_bytes):
+    """Insert a new row for engine-driven copy if not exists."""
+    base = os.path.basename(filename)
+    if base in file_row_ids:
+        return file_row_ids[base]
+    row_count = len(file_table.get_children())
+    is_alternate = (row_count % 2 == 1)
+    tags = ("normal_alt",) if is_alternate else ("normal",)
+    size_str = format_size(size_bytes) if isinstance(size_bytes, (int, float)) else str(size_bytes)
+    iid = file_table.insert("", "end", values=(base, size_str, "-", "-"), tags=tags)
+    file_row_ids[base] = iid
+    file_table.yview_moveto(1)
+    return iid
+
+def _update_engine_row_hash(filename, src_hash=None, dst_hash=None, match=True):
+    base = os.path.basename(filename)
+    iid = file_row_ids.get(base)
+    if not iid:
+        return
+    vals = list(file_table.item(iid, 'values'))
+    # vals: [Filename, Size, Source Hash, Target Hash]
+    if src_hash is not None:
+        vals[2] = src_hash if src_hash else '-'
+    if dst_hash is not None:
+        vals[3] = dst_hash if dst_hash else '-'
+    # Apply mismatch coloring if needed
+    # Determine row index for alternate styling
+    items = file_table.get_children()
+    try:
+        row_index = items.index(iid)
+    except ValueError:
+        row_index = 0
+    is_alternate = (row_index % 2 == 1)
+    if match:
+        tags = ("normal_alt",) if is_alternate else ("normal",)
+    else:
+        tags = ("mismatch_alt",) if is_alternate else ("mismatch",)
+    file_table.item(iid, values=vals, tags=tags)
+
+def _mark_engine_row_done(filename, match=True):
+    _update_engine_row_hash(filename, match=match)
+
+# File to store recent locations
+HISTORY_FILE = "path_history.json"
+recent_sources = []
+recent_targets = []
+
+def format_size(size_bytes):
+    """Format bytes to human readable format"""
+    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+        if size_bytes < 1024.0:
+            return f"{size_bytes:.2f} {unit}"
+        size_bytes /= 1024.0
+    return f"{size_bytes:.2f} PB"
+
+def load_history():
+    """Load recent paths from history file"""
+    global recent_sources, recent_targets
+    try:
+        if os.path.exists(HISTORY_FILE):
+            with open(HISTORY_FILE, 'r') as f:
+                data = json.load(f)
+                recent_sources = data.get('sources', [])[:5]
+                recent_targets = data.get('targets', [])[:5]
+    except:
+        recent_sources = []
+        recent_targets = []
+
+def save_history():
+    """Save recent paths to history file"""
+    try:
+        data = {
+            'sources': recent_sources[:5],
+            'targets': recent_targets[:5]
+        }
+        with open(HISTORY_FILE, 'w') as f:
+            json.dump(data, f, indent=2)
+    except:
+        pass
+
+def add_to_history(path, is_source=True):
+    """Add a path to history, keeping only last 5 unique entries"""
+    global recent_sources, recent_targets
+    history = recent_sources if is_source else recent_targets
+    
+    # Remove if already exists
+    if path in history:
+        history.remove(path)
+    
+    # Add to beginning
+    history.insert(0, path)
+    
+    # Keep only last 5
+    if is_source:
+        recent_sources = history[:5]
+    else:
+        recent_targets = history[:5]
+    
+    save_history()
+
+def calculate_md5(file_path):
+    """Calculate MD5 hash of a file"""
+    hash_md5 = hashlib.md5()
+    try:
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(4096), b""):
+                hash_md5.update(chunk)
+        return hash_md5.hexdigest()
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+def add_completed_file_to_table(filename, source_path, target_path):
+    """Calculate hashes and add completed file to table"""
+    try:
+        # Check if hash validation is enabled
+        hash_enabled = hash_var.get()
+        
+        if not hash_enabled:
+            # Hash validation disabled - show "Hash not calculated"
+            file_size = 0
+            if os.path.exists(target_path):
+                file_size = os.path.getsize(target_path)
+            
+            gui_queue.put(("add_table_row", {
+                "filename": filename,
+                "size": f"{file_size:,} bytes",
+                "src_hash": "Hash not calculated",
+                "dst_hash": "Hash not calculated",
+                "hash_match": True  # No validation, so no red color
+            }))
+            return
+        
+        # Hash validation enabled - calculate hashes
+        source_hash = "Calculating..."
+        target_hash = "Calculating..."
+        
+        # Add to table first with placeholder
+        gui_queue.put(("add_table_row", {
+            "filename": filename,
+            "size": "Unknown",
+            "src_hash": source_hash,
+            "dst_hash": target_hash,
+            "hash_match": True
+        }))
+        
+        # Calculate actual hashes if paths exist
+        if os.path.exists(source_path):
+            source_hash = calculate_md5(source_path)
+        else:
+            source_hash = "Source not found"
+            
+        if os.path.exists(target_path):
+            target_hash = calculate_md5(target_path)
+            file_size = os.path.getsize(target_path)
+        else:
+            target_hash = "Target not found"
+            file_size = 0
+        
+        # Check if hashes match (only if both are valid hashes)
+        hash_match = True
+        if (source_hash != "Source not found" and target_hash != "Target not found" and 
+            not source_hash.startswith("Error") and not target_hash.startswith("Error")):
+            hash_match = (source_hash == target_hash)
+        
+        # Update table with actual values
+        gui_queue.put(("update_last_table_row", {
+            "filename": filename,
+            "size": f"{file_size:,} bytes",
+            "src_hash": source_hash,
+            "dst_hash": target_hash,
+            "hash_match": hash_match
+        }))
+        
+    except Exception as e:
+        gui_queue.put(("add_table_row", {
+            "filename": filename,
+            "size": "Error",
+            "src_hash": f"Error: {str(e)}",
+            "dst_hash": f"Error: {str(e)}",
+            "hash_match": True
+        }))
+
+def start_copy_process(source, target):
+    """Start internal SafeCopyEngine copy (replaces robocopy)."""
+    global current_engine
+    gui_queue.put(("file_label", "Preparing copy..."))
+    gui_queue.put(("full_path_label", f"Source: {source} → Target: {target}"))
+    gui_queue.put(("file_progress", 0))
+    gui_queue.put(("overall_progress", 0))
+    gui_queue.put(("clear_table", None))
+
+    verify = hash_var.get()
+    engine = SafeCopyEngine(verify_hash=verify)
+    current_engine = engine
+
+    def cb_file_start(path, size):
+        gui_queue.put(("engine_file_start", path, size))
+
+    def cb_source_hash(path, shash):
+        gui_queue.put(("engine_source_hash", path, shash if shash else "Hash not calculated"))
+
+    def cb_target_hash(path, thash, match):
+        gui_queue.put(("engine_target_hash", path, thash if thash else "Hash not calculated", match))
+
+    def cb_copy_progress(label, percent):
+        gui_queue.put(("engine_copy_progress", label, percent))
+
+    def cb_file_done(path, success, shash, thash, duration):
+        gui_queue.put(("engine_file_done", path, success, duration))
+        if not success:
+            gui_queue.put(("status", f"Cancelled at {os.path.basename(path)}"))
+
+    def cb_overall(percent, idx, total):
+        gui_queue.put(("engine_overall", percent, idx, total))
+        if percent >= 100:
+            gui_queue.put(("copy_complete", None))
+
+    def cb_global(msg):
+        gui_queue.put(("status", msg))
+
+    callbacks = {
+        'file_start': cb_file_start,
+        'source_hash': cb_source_hash,
+        'target_hash': cb_target_hash,
+        'copy_progress': cb_copy_progress,
+        'file_done': cb_file_done,
+        'overall_progress': cb_overall,
+        'global_message': cb_global
+    }
+
+    def worker():
+        try:
+            engine.copy_tree(source, target, callbacks)
+        except Exception as e:
+            gui_queue.put(("error", str(e)))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+def monitor_existing_copy():
+    """Monitor existing robocopy process by reading log files"""
+    # Look for recent robocopy log files
+    possible_logs = []
+    temp_dir = "C:\\temp"
+    
+    if os.path.exists(temp_dir):
+        for file in os.listdir(temp_dir):
+            if file.startswith("robocopy") and file.endswith(".log"):
+                log_path = os.path.join(temp_dir, file)
+                possible_logs.append((log_path, os.path.getmtime(log_path)))
+    
+    if not possible_logs:
+        gui_queue.put(("file_label", "No robocopy log files found"))
+        gui_queue.put(("file_progress", 0))
+        gui_queue.put(("overall_progress", 0))
+        gui_queue.put(("enable_stop", False))
+        return
+    
+    # Use the most recent log file
+    log_file = max(possible_logs, key=lambda x: x[1])[0]
+    gui_queue.put(("file_label", "Starting monitoring..."))
+    
+    gui_queue.put(("enable_stop", True))
+    gui_queue.put(("file_progress", 0))
+    gui_queue.put(("overall_progress", 0))
+    
+    # Clear the table at start
+    gui_queue.put(("clear_table", None))
+    
+    # Start monitoring the log file in a separate thread
+    threading.Thread(target=monitor_log_file, args=(log_file,), daemon=True).start()
+
+def monitor_log_file(log_file, process=None, source_base="", target_base=""):
+    """Monitor robocopy log file for progress updates"""
+    try:
+        gui_queue.put(("file_label", "Starting log monitoring..."))
+        
+        # First, check if robocopy process has already completed
+        if os.path.exists(log_file):
+            with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+                
+                # Check if the log shows completion
+                if "Ended :" in content:
+                    # Parse final results
+                    lines = content.split('\n')
+                    files_line = None
+                    bytes_line = None
+                    ended_line = None
+                    
+                    for line in lines:
+                        if line.strip().startswith("Files :"):
+                            files_line = line.strip()
+                        elif line.strip().startswith("Bytes :"):
+                            bytes_line = line.strip()
+                        elif line.strip().startswith("Ended :"):
+                            ended_line = line.strip()
+                    
+                    # Show completion status
+                    if files_line and bytes_line:
+                        gui_queue.put(("file_label", "Copy operation completed"))
+                        gui_queue.put(("file_progress", 100))
+                        gui_queue.put(("overall_progress", 100))
+                        
+                        # Extract file counts
+                        parts = files_line.split()
+                        if len(parts) >= 6:
+                            total_files = parts[2]
+                            copied_files = parts[3]
+                            failed_files = parts[6]
+                            
+                            status_msg = f"Completed: {copied_files}/{total_files} files copied"
+                            if int(failed_files) > 0:
+                                status_msg += f", {failed_files} failed"
+                            gui_queue.put(("file_label", status_msg))
+                        
+                        # Show completed files in the table
+                        show_completed_files_in_table(content)
+                    
+                    gui_queue.put(("enable_stop", False))
+                    return
+        
+        # Get initial file position (start from end to only read new content)
+        last_position = 0
+        if os.path.exists(log_file):
+            with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
+                f.seek(0, 2)  # Go to end
+                last_position = f.tell()
+        
+        # Monitor variables
+        files_copied = 0
+        current_file = ""
+        current_file_full_path = ""
+        current_target_path = ""
+        last_activity = datetime.now()
+        
+        # Read log file continuously
+        while not stop_flag.is_set():
+            try:
+                if os.path.exists(log_file):
+                    with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
+                        f.seek(last_position)
+                        new_lines = f.readlines()
+                        last_position = f.tell()
+                        
+                        for line in new_lines:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            
+                            last_activity = datetime.now()
+                            
+                            # Look for percentage progress lines (robocopy format: " 50.5%")
+                            percentage_match = re.search(r'^\s*(\d+\.?\d*)%\s*$', line)
+                            if percentage_match:
+                                percentage = float(percentage_match.group(1))
+                                
+                                # Use the last seen filename and full path
+                                if current_file:
+                                    gui_queue.put(("file_label", f"Copying: {current_file} ({percentage:.1f}%)"))
+                                    gui_queue.put(("full_path_label", f"Full path: {current_file_full_path}"))
+                                    gui_queue.put(("file_progress", percentage))
+                                    
+                                    # If file completed (100%), add to table with hashes
+                                    if percentage == 100.0:
+                                        files_copied += 1
+                                        # Calculate hashes in background thread
+                                        threading.Thread(target=add_completed_file_to_table, 
+                                                       args=(current_file, current_file_full_path, current_target_path), 
+                                                       daemon=True).start()
+                                    
+                                    overall_est = min(95, (files_copied * 20) + (percentage / 20))
+                                    gui_queue.put(("overall_progress", overall_est))
+                                else:
+                                    gui_queue.put(("file_label", f"Progress: {percentage:.1f}%"))
+                                    gui_queue.put(("file_progress", percentage))
+                            
+                            # Look for new files being copied
+                            elif "New File" in line:
+                                parts = line.split()
+                                # Find filename (last part with extension)
+                                for part in reversed(parts):
+                                    if '.' in part and not '->' in part and len(part) > 3:
+                                        current_file = part
+                                        # Construct full paths
+                                        current_file_full_path = os.path.join(source_base, current_file) if source_base else current_file
+                                        current_target_path = os.path.join(target_base, current_file) if target_base else current_file
+                                        gui_queue.put(("file_label", f"Starting: {current_file}"))
+                                        gui_queue.put(("full_path_label", f"Source: {current_file_full_path}"))
+                                        break
+                            
+                            # Look for completed files
+                            elif "100%" in line and "New File" in line:
+                                parts = line.split()
+                                for part in reversed(parts):
+                                    if '.' in part and not '->' in part:
+                                        if part != current_file:
+                                            current_file = part
+                                            files_copied += 1
+                                            gui_queue.put(("file_label", f"Completed: {part}"))
+                                            gui_queue.put(("file_progress", 100))
+                                        break
+                
+                time.sleep(0.5)  # Check every 0.5 seconds for more responsive updates
+                
+            except Exception as e:
+                gui_queue.put(("error", f"Error monitoring log: {str(e)}"))
+                break
+        
+        gui_queue.put(("file_label", "Monitoring stopped"))
+        gui_queue.put(("enable_stop", False))
+        
+    except Exception as e:
+        gui_queue.put(("error", f"Error in log monitoring: {str(e)}"))
+        gui_queue.put(("enable_stop", False))
+
+def show_completed_files_in_table(log_content):
+    """Parse log content and show completed files in the table"""
+    lines = log_content.split('\n')
+    in_file_section = False
+    
+    for line in lines:
+        line = line.strip()
+        
+        # Start of file section
+        if "---" in line or line.startswith("New File") or line.startswith("100%"):
+            in_file_section = True
+            continue
+        
+        # End of file section
+        if line.startswith("Files :") or line.startswith("Dirs :"):
+            in_file_section = False
+            continue
+        
+        if in_file_section and line:
+            # Look for completed files (100% or without percentage)
+            if "100%" in line or ("New File" in line and "%" not in line):
+                # Extract file info
+                parts = line.split()
+                filename = None
+                file_size = "Unknown"
+                
+                # Find filename and size
+                for i, part in enumerate(parts):
+                    if re.match(r'^\d+(\.\d+)?[kmgtKMGT]$', part):
+                        file_size = part
+                        if i + 1 < len(parts):
+                            filename = parts[i + 1]
+                        break
+                
+                # Fallback filename detection
+                if not filename:
+                    for part in reversed(parts):
+                        if '.' in part and not '->' in part:
+                            filename = part
+                            break
+                
+                if filename and '.' in filename:
+                    gui_queue.put(("add_table_row", {
+                        "filename": filename,
+                        "size": file_size,
+                        "src_hash": "Completed",
+                        "dst_hash": "✓"
+                    }))
+
+def toggle_copy():
+    """Toggle between start and stop operations for SafeCopyEngine."""
+    global current_engine
+    current_text = copy_button.cget("text")
+    if current_text == "Start Copy":
+        source = source_entry.get().strip()
+        target = target_entry.get().strip()
+        if not source or not target:
+            gui_queue.put(("file_label", "Please select source and target paths"))
+            return
+        if not os.path.exists(source):
+            gui_queue.put(("file_label", "Source path does not exist"))
+            return
+        add_to_history(source, is_source=True)
+        add_to_history(target, is_source=False)
+        stop_flag.clear()
+        copy_button.config(text="Stop Copy", bg="red", fg="white")
+        threading.Thread(target=start_copy_process, args=(source, target), daemon=True).start()
+    else:
+        stop_flag.set()
+        if current_engine:
+            current_engine.stop.set()
+        copy_button.config(text="Start Copy", bg="green", fg="white")
+        gui_queue.put(("file_label", "Stopping process..."))
+
+def process_gui_queue():
+    """Drain GUI message queue and update widgets."""
+    try:
+        while True:
+            msg = gui_queue.get_nowait()
+            kind = msg[0]
+            if kind == "error":
+                messagebox.showerror("Error", msg[1])
+            elif kind == "warning":
+                messagebox.showwarning("Warning", msg[1])
+            elif kind == "info":
+                messagebox.showinfo("Info", msg[1])
+            elif kind == "file_label":
+                file_label.config(text=msg[1])
+            elif kind == "status":
+                file_label.config(text=msg[1])
+            elif kind == "full_path_label":
+                full_path_label.config(text=msg[1])
+            elif kind == "file_progress":
+                file_progress["value"] = msg[1]
+            elif kind == "overall_progress":
+                overall_progress["value"] = msg[1]
+            elif kind == "clear_table":
+                for item in file_table.get_children():
+                    file_table.delete(item)
+                file_row_ids.clear()
+            elif kind == "add_table_row":
+                data = msg[1]
+                row_count = len(file_table.get_children())
+                is_alt = (row_count % 2 == 1)
+                if data.get("hash_match", True):
+                    tags = ("normal_alt",) if is_alt else ("normal",)
+                else:
+                    tags = ("mismatch_alt",) if is_alt else ("mismatch",)
+                iid = file_table.insert("", "end", values=(data["filename"], data["size"], data["src_hash"], data["dst_hash"]), tags=tags)
+                file_row_ids[data["filename"]] = iid
+                file_table.yview_moveto(1)
+            elif kind == "update_last_table_row":
+                data = msg[1]
+                items = file_table.get_children()
+                if items:
+                    iid = items[-1]
+                    row_index = len(items) - 1
+                    is_alt = (row_index % 2 == 1)
+                    if data.get("hash_match", True):
+                        tags = ("normal_alt",) if is_alt else ("normal",)
+                    else:
+                        tags = ("mismatch_alt",) if is_alt else ("mismatch",)
+                    file_table.item(iid, values=(data["filename"], data["size"], data["src_hash"], data["dst_hash"]), tags=tags)
+            # Engine messages
+            elif kind == "engine_file_start":
+                _insert_engine_row(msg[1], msg[2])
+                file_label.config(text=f"Starting: {os.path.basename(msg[1])}")
+                file_progress["value"] = 0
+            elif kind == "engine_source_hash":
+                _update_engine_row_hash(msg[1], src_hash=msg[2])
+            elif kind == "engine_target_hash":
+                _update_engine_row_hash(msg[1], dst_hash=msg[2], match=msg[3])
+            elif kind == "engine_copy_progress":
+                label, pct = msg[1], msg[2]
+                file_label.config(text=f"{label} ({pct:.1f}%)")
+                file_progress["value"] = pct
+            elif kind == "engine_file_done":
+                file_label.config(text=f"Done: {os.path.basename(msg[1])}")
+                file_progress["value"] = 100
+            elif kind == "engine_overall":
+                overall_progress["value"] = msg[1]
+            elif kind == "copy_complete":
+                copy_button.config(text="Start Copy", bg="green", fg="white")
+                file_label.config(text="Copy complete")
+            gui_queue.task_done()
+    except queue.Empty:
+        pass
+    root.after(100, process_gui_queue)
+
+def update_source_dropdown(event=None):
+    source_entry['values'] = recent_sources
+
+def update_target_dropdown(event=None):
+    target_entry['values'] = recent_targets
+
+def browse_source_folder():
+    folder = filedialog.askdirectory(title="Select Source Folder")
+    if folder:
+        source_entry.delete(0, tk.END)
+        source_entry.insert(0, folder)
+        add_to_history(folder, is_source=True)
+        update_source_dropdown()
+
+def browse_target_folder():
+    folder = filedialog.askdirectory(title="Select Target Folder")
+    if folder:
+        target_entry.delete(0, tk.END)
+        target_entry.insert(0, folder)
+        add_to_history(folder, is_source=False)
+        update_target_dropdown()
+
+# GUI setup
+root = tk.Tk()
+root.title("File Copy Tool with Hash Validation")
+root.geometry("900x600")  # Set default window size (width x height)
+root.minsize(850, 550)    # Set minimum window size
+
+# Load history
+load_history()
+
+# Add some default paths if history is empty
+if not recent_sources:
+    recent_sources = ["\\\\ptnas1-int\\builds\\PA\\PA.Ultra.Full\\PAoDB-Dev\\10.8.0.4555\\EncryptedSetup\\"]
+if not recent_targets:
+    recent_targets = ["C:\\temp\\", "C:\\downloads\\", "D:\\backup\\"]
+
+# Source path frame
+tk.Label(root, text="Source Path:").grid(row=0, column=0, sticky="e", padx=(5, 2))
+source_frame = tk.Frame(root)
+source_frame.grid(row=0, column=1, padx=(2, 5), pady=5, sticky="ew")
+source_frame.grid_columnconfigure(0, weight=1)
+
+source_entry = ttk.Combobox(source_frame, values=recent_sources, width=50)
+source_entry.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+source_entry.bind('<Button-1>', update_source_dropdown)
+source_entry.bind('<FocusIn>', update_source_dropdown)
+
+source_browse_btn = tk.Button(source_frame, text="Browse", command=browse_source_folder, width=8)
+source_browse_btn.grid(row=0, column=1)
+
+# Target path frame
+tk.Label(root, text="Target Path:").grid(row=1, column=0, sticky="e", padx=(5, 2))
+target_frame = tk.Frame(root)
+target_frame.grid(row=1, column=1, padx=(2, 5), pady=5, sticky="ew")
+target_frame.grid_columnconfigure(0, weight=1)
+
+target_entry = ttk.Combobox(target_frame, values=recent_targets, width=50)
+target_entry.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+target_entry.bind('<Button-1>', update_target_dropdown)
+target_entry.bind('<FocusIn>', update_target_dropdown)
+
+target_browse_btn = tk.Button(target_frame, text="Browse", command=browse_target_folder, width=8)
+target_browse_btn.grid(row=0, column=1)
+
+hash_var = tk.BooleanVar(value=True)  # Enable by default
+tk.Checkbutton(root, text="✓ Enable MD5 Hash Validation", variable=hash_var).grid(row=2, column=1, sticky="w", padx=5)
+
+button_frame = tk.Frame(root)
+button_frame.grid(row=3, column=1, pady=10)
+copy_button = tk.Button(button_frame, text="Start Copy", command=toggle_copy, width=15, bg="green", fg="white")
+copy_button.pack(padx=5)
+
+# Full path label
+full_path_label = tk.Label(root, text="", font=("Arial", 8), fg="blue", wraplength=600)
+full_path_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=5, pady=(5, 0))
+
+file_label = tk.Label(root, text="File Progress:")
+file_label.grid(row=5, column=1, sticky="w", padx=5)
+
+file_progress = ttk.Progressbar(root, length=400)
+file_progress.grid(row=6, column=1, pady=(0, 10), padx=5, sticky="ew")
+
+overall_label = tk.Label(root, text="Total Progress:")
+overall_label.grid(row=7, column=1, sticky="w", padx=5)
+
+overall_progress = ttk.Progressbar(root, length=400)
+overall_progress.grid(row=8, column=1, pady=(0, 10), padx=5, sticky="ew")
+
+# File details table
+tk.Label(root, text="File Details (with Hash Validation):", font=("Arial", 10, "bold")).grid(row=9, column=0, columnspan=2, sticky="w", padx=5, pady=(10, 5))
+
+# Create frame for table and scrollbar
+table_frame = tk.Frame(root)
+table_frame.grid(row=10, column=0, columnspan=2, padx=5, pady=5, sticky="nsew")
+
+# Configure grid weights for resizing
+root.grid_rowconfigure(10, weight=1)
+root.grid_columnconfigure(0, weight=0)  # Labels column - fixed width
+root.grid_columnconfigure(1, weight=1)  # Content column - expandable
+
+# Create scrollbar
+table_scrollbar = ttk.Scrollbar(table_frame, orient="vertical")
+table_scrollbar.pack(side="right", fill="y")
+
+# Create treeview (table)
+file_table = ttk.Treeview(
+    table_frame,
+    columns=("Filename", "Size", "Source Hash", "Target Hash"),
+    show="headings",
+    height=8,
+    yscrollcommand=table_scrollbar.set
+)
+
+# Configure scrollbar
+table_scrollbar.config(command=file_table.yview)
+
+# Add style for grid lines
+style = ttk.Style()
+style.configure("Treeview", 
+                rowheight=25,
+                borderwidth=1,
+                relief="solid")
+style.layout("Treeview", [('Treeview.treearea', {'sticky': 'nswe'})])
+# Enable grid lines by setting the tree's borderwidth
+style.configure("Treeview.Heading", 
+                borderwidth=1, 
+                relief="solid")
+
+# Define columns
+file_table.heading("Filename", text="Filename")
+file_table.heading("Size", text="File Size")
+file_table.heading("Source Hash", text="Source Hash (MD5)")
+file_table.heading("Target Hash", text="Target Hash (MD5)")
+
+# Set column widths (MD5 hashes are 32 characters)
+file_table.column("Filename", width=180, minwidth=120)
+file_table.column("Size", width=80, minwidth=60)
+file_table.column("Source Hash", width=270, minwidth=200)
+file_table.column("Target Hash", width=270, minwidth=200)
+
+# Configure row colors for hash validation and alternating rows
+file_table.tag_configure("normal", background="white", foreground="black")
+file_table.tag_configure("normal_alt", background="#f0f0f0", foreground="black")  # Light gray alternate
+file_table.tag_configure("mismatch", background="#ffcccc", foreground="red")
+file_table.tag_configure("mismatch_alt", background="#ffaaaa", foreground="red")  # Darker red alternate
+
+file_table.pack(side="left", fill="both", expand=True)
+
+root.after(100, process_gui_queue)
+root.mainloop()
